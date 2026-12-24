@@ -1,0 +1,66 @@
+# Fork-only file. Replaces upstream's sync.yaml, which is disabled in the Actions settings: its
+# `gh repo sync` fails whenever upstream changes a workflow file, because the built-in token may
+# not push such a change. This one merges everything except .github/workflows.
+# The deploy workflows start when a workflow with this exact name ends, so keep the name.
+name: Upstream Sync
+
+on:
+  schedule:
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  UPSTREAM: dreamhunter2333/cloudflare_temp_email
+  BRANCH: main
+
+jobs:
+  sync:
+    name: Merge upstream
+    if: github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "$BRANCH"
+          sha=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$sha" HEAD; then
+            echo "Already contains upstream $sha." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          skipped=$(git diff --name-only "$(git merge-base HEAD "$sha")" "$sha" -- .github/workflows)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-commit --no-ff "$sha" || git rev-parse --quiet --verify MERGE_HEAD
+          git rm -rfq .github/workflows
+          git checkout HEAD -- .github/workflows
+          conflicts=$(git diff --name-only --diff-filter=U)
+          if [ -n "$conflicts" ]; then
+            echo "::error::Merge conflicts, nothing was pushed: ${conflicts//$'\n'/ }"
+            exit 1
+          fi
+          git commit -m "🔀 merge(upstream): sync ${sha:0:7}"
+          gh auth setup-git
+          git push "https://github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$BRANCH"
+
+          echo "Merged upstream $sha." >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$skipped" ]; then
+            echo "::warning::Upstream workflow changes were left out, review them by hand: ${skipped//$'\n'/ }"
+          fi
